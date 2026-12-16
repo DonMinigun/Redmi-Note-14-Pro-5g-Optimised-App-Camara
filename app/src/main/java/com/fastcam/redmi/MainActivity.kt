@@ -13,7 +13,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
-import android.util.Range
 import android.util.Size
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
@@ -32,7 +31,6 @@ import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -40,7 +38,6 @@ import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
-import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
@@ -82,24 +79,22 @@ class MainActivity : AppCompatActivity() {
     private var activeRecording: Recording? = null
 
     private var lensFacing = CameraSelector.LENS_FACING_BACK
-    private var flashMode = ImageCapture.FLASH_MODE_AUTO
-    private var useHdrQualityMode = false
-    private var videoProfile = VideoProfile.FHD_60
+    private var flashMode = ImageCapture.FLASH_MODE_OFF
+    private var useMaxQualityMode = false
+    private var videoProfile = VideoProfile.FHD_30
 
-    // Tracks whether Preview + ImageCapture + VideoCapture are bound together for 0ms video start
-    private var isVideoBoundSimultaneously = false
+    private var isCapturingPhoto = false
     private var isRecording = false
-    private var needsPhotoRestoreAfterVideo = false
+    private var isTransitioningVideo = false
 
     private var lastMediaUri: Uri? = null
     private var lastMediaMime: String = "image/jpeg"
     private var currentRotation = Surface.ROTATION_0
     private var evHideJob: Job? = null
 
-    enum class VideoProfile(val label: String, val quality: Quality, val fps: Int) {
-        FHD_60("1080p 60", Quality.FHD, 60),
-        FHD_30("1080p 30", Quality.FHD, 30),
-        UHD_30("4K 30", Quality.UHD, 30)
+    enum class VideoProfile(val label: String, val quality: Quality) {
+        FHD_30("1080p 30", Quality.FHD),
+        UHD_30("4K 30", Quality.UHD)
     }
 
     private val permissionLauncher = registerForActivityResult(
@@ -172,9 +167,6 @@ class MainActivity : AppCompatActivity() {
         cameraExecutor.shutdown()
     }
 
-    /**
-     * Prevents HyperOS from throttling unknown camera apps down to 60 Hz.
-     */
     @Suppress("DEPRECATION")
     private fun requestHighestRefreshRate() {
         try {
@@ -188,7 +180,6 @@ class MainActivity : AppCompatActivity() {
                 preferredDisplayModeId = highest.modeId
             }
         } catch (_: Exception) {
-            // Safe fallback to default refresh rate
         }
     }
 
@@ -230,7 +221,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                     null
                 }
-                bindCameraUseCases(videoOnlyMode = false)
+                bindPhotoUseCases()
             } catch (e: Exception) {
                 Toast.makeText(
                     this@MainActivity,
@@ -241,43 +232,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    @OptIn(ExperimentalCamera2Interop::class, ExperimentalZeroShutterLag::class)
-    private fun bindCameraUseCases(videoOnlyMode: Boolean, onBound: (() -> Unit)? = null) {
+    /**
+     * Modo Foto: estrictamente 2 flujos (Preview + ImageCapture), sin ZSL privado
+     * ni overrides HIGH_QUALITY en el flujo repetitivo que bloquean MediaTek CamHAL3.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun bindPhotoUseCases() {
         val provider = cameraProvider ?: return
-        val baseSelector = CameraSelector.Builder()
+        val selector = CameraSelector.Builder()
             .requireLensFacing(lensFacing)
             .build()
 
-        // Use Vendor HDR Extension when requested and exposed by HyperOS HAL (only outside video-only mode)
-        val extMgr = extensionsManager
-        val useVendorHdr = useHdrQualityMode && !videoOnlyMode &&
-            extMgr != null &&
-            try {
-                extMgr.isExtensionAvailable(baseSelector, ExtensionMode.HDR)
-            } catch (_: Exception) {
-                false
-            }
-
-        val activeSelector = if (useVendorHdr) {
-            extMgr!!.getExtensionEnabledCameraSelector(baseSelector, ExtensionMode.HDR)
-        } else {
-            baseSelector
-        }
-
-        // Full 4:3 sensor resolution for photos (12.5MP pixel-binned without crop)
         val photoResSelector = ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
             .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
             .build()
 
-        // Preview UseCase with OIS enabled via Camera2Interop
         val previewBuilder = Preview.Builder()
             .setTargetRotation(currentRotation)
-        if (!videoOnlyMode) {
-            previewBuilder.setResolutionSelector(photoResSelector)
-        }
-        Camera2Interop.Extender(previewBuilder).apply {
-            setCaptureRequestOption(
+            .setResolutionSelector(photoResSelector)
+
+        if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+            Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
             )
@@ -286,12 +262,12 @@ class MainActivity : AppCompatActivity() {
             it.surfaceProvider = binding.previewView.surfaceProvider
         }
 
-        // ImageCapture UseCase tuned for native stock quality without AI overhead
-        val captureMode = if (useHdrQualityMode) {
+        val captureMode = if (useMaxQualityMode) {
             ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
         } else {
-            ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
+            ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
         }
+
         val imageCaptureBuilder = ImageCapture.Builder()
             .setCaptureMode(captureMode)
             .setFlashMode(flashMode)
@@ -299,27 +275,46 @@ class MainActivity : AppCompatActivity() {
             .setTargetRotation(currentRotation)
             .setResolutionSelector(photoResSelector)
 
-        Camera2Interop.Extender(imageCaptureBuilder).apply {
-            setCaptureRequestOption(
+        if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+            Camera2Interop.Extender(imageCaptureBuilder).setCaptureRequestOption(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-            )
-            setCaptureRequestOption(
-                CaptureRequest.NOISE_REDUCTION_MODE,
-                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-            )
-            setCaptureRequestOption(
-                CaptureRequest.EDGE_MODE,
-                CaptureRequest.EDGE_MODE_HIGH_QUALITY
-            )
-            setCaptureRequestOption(
-                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
-                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
             )
         }
         val imgCap = imageCaptureBuilder.build()
 
-        // VideoCapture UseCase with Recorder + EIS/OIS stabilization
+        provider.unbindAll()
+        videoCapture = null
+        imageCapture = imgCap
+        camera = provider.bindToLifecycle(this, selector, preview, imgCap)
+
+        updateQualityPillUI()
+        observeCameraZoomAndEv()
+    }
+
+    /**
+     * Modo Video: estrictamente 2 flujos (Preview + VideoCapture) para evitar bloqueos del HAL.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun bindVideoUseCases() {
+        val provider = cameraProvider ?: return
+        val selector = CameraSelector.Builder()
+            .requireLensFacing(lensFacing)
+            .build()
+
+        val previewBuilder = Preview.Builder()
+            .setTargetRotation(currentRotation)
+
+        if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+            Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+            )
+        }
+        val preview = previewBuilder.build().also {
+            it.surfaceProvider = binding.previewView.surfaceProvider
+        }
+
         val qualitySelector = QualitySelector.from(
             videoProfile.quality,
             FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD)
@@ -328,67 +323,17 @@ class MainActivity : AppCompatActivity() {
             .setQualitySelector(qualitySelector)
             .build()
 
-        val vidCap = buildVideoCapture(recorder, applyFpsRange = true)
-
-        provider.unbindAll()
-
-        if (videoOnlyMode) {
-            isVideoBoundSimultaneously = false
-            imageCapture = null
-            videoCapture = vidCap
-            camera = try {
-                provider.bindToLifecycle(this, baseSelector, preview, vidCap)
-            } catch (_: IllegalArgumentException) {
-                val safeVid = buildVideoCapture(recorder, applyFpsRange = false)
-                videoCapture = safeVid
-                provider.bindToLifecycle(this, baseSelector, preview, safeVid)
-            }
-        } else if (useVendorHdr) {
-            // Vendor Extensions only support Preview + ImageCapture simultaneously
-            isVideoBoundSimultaneously = false
-            imageCapture = imgCap
-            videoCapture = null
-            camera = provider.bindToLifecycle(this, activeSelector, preview, imgCap)
-        } else {
-            // Try binding all 3 streams together so Quick Video starts in 0ms!
-            camera = try {
-                val bound = provider.bindToLifecycle(this, activeSelector, preview, imgCap, vidCap)
-                imageCapture = imgCap
-                videoCapture = vidCap
-                isVideoBoundSimultaneously = true
-                bound
-            } catch (_: IllegalArgumentException) {
-                // Fallback if HAL rejects ZSL + VideoCapture simultaneously
-                try {
-                    val safeVid = buildVideoCapture(recorder, applyFpsRange = false)
-                    val bound = provider.bindToLifecycle(this, activeSelector, preview, imgCap, safeVid)
-                    imageCapture = imgCap
-                    videoCapture = safeVid
-                    isVideoBoundSimultaneously = true
-                    bound
-                } catch (_: IllegalArgumentException) {
-                    isVideoBoundSimultaneously = false
-                    imageCapture = imgCap
-                    videoCapture = null
-                    provider.bindToLifecycle(this, activeSelector, preview, imgCap)
-                }
-            }
-        }
-
-        updateQualityPillUI(useVendorHdr)
-        observeCameraZoomAndEv()
-        onBound?.invoke()
-    }
-
-    private fun buildVideoCapture(recorder: Recorder, applyFpsRange: Boolean): VideoCapture<Recorder> {
-        val builder = VideoCapture.Builder(recorder)
+        val vidCap = VideoCapture.Builder(recorder)
             .setTargetRotation(currentRotation)
             .setVideoStabilizationEnabled(true)
+            .build()
 
-        if (applyFpsRange && lensFacing == CameraSelector.LENS_FACING_BACK && videoProfile == VideoProfile.FHD_60) {
-            builder.setTargetFrameRate(Range(60, 60))
-        }
-        return builder.build()
+        provider.unbindAll()
+        imageCapture = null
+        videoCapture = vidCap
+        camera = provider.bindToLifecycle(this, selector, preview, vidCap)
+
+        observeCameraZoomAndEv()
     }
 
     private fun observeCameraZoomAndEv() {
@@ -411,16 +356,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupControls() {
-        // Photo Shutter
+        updateFlashIcon()
+        updateQualityPillUI()
+        binding.btnVideoQuality.text = videoProfile.label
+
         binding.btnShutter.setOnClickListener {
-            if (isRecording && imageCapture == null) return@setOnClickListener
+            if (isRecording || isTransitioningVideo || isCapturingPhoto) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             animateShutterButton()
             takePhoto()
         }
 
-        // Quick Video Record Button
         binding.btnQuickVideo.setOnClickListener {
+            if (isTransitioningVideo) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             if (isRecording) {
                 stopVideoRecording()
@@ -429,12 +377,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Flash toggle + Long-press Hardware Diagnostics
         binding.btnFlash.setOnClickListener {
             flashMode = when (flashMode) {
+                ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_AUTO
                 ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
-                ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_OFF
-                else -> ImageCapture.FLASH_MODE_AUTO
+                else -> ImageCapture.FLASH_MODE_OFF
             }
             imageCapture?.flashMode = flashMode
             updateFlashIcon()
@@ -448,38 +395,32 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        // Quality Mode Toggle (ZSL instant vs HDR/HQ max detail)
         binding.btnQualityMode.setOnClickListener {
-            if (isRecording) return@setOnClickListener
-            useHdrQualityMode = !useHdrQualityMode
-            bindCameraUseCases(videoOnlyMode = false)
+            if (isRecording || isTransitioningVideo) return@setOnClickListener
+            useMaxQualityMode = !useMaxQualityMode
+            bindPhotoUseCases()
         }
 
-        // Video Profile Toggle (1080p 60 -> 1080p 30 -> 4K 30)
         binding.btnVideoQuality.setOnClickListener {
-            if (isRecording) return@setOnClickListener
+            if (isRecording || isTransitioningVideo) return@setOnClickListener
             videoProfile = when (videoProfile) {
-                VideoProfile.FHD_60 -> VideoProfile.FHD_30
                 VideoProfile.FHD_30 -> VideoProfile.UHD_30
-                VideoProfile.UHD_30 -> VideoProfile.FHD_60
+                VideoProfile.UHD_30 -> VideoProfile.FHD_30
             }
             binding.btnVideoQuality.text = videoProfile.label
-            bindCameraUseCases(videoOnlyMode = false)
         }
 
-        // Flip Front / Rear Camera
         binding.btnFlipCamera.setOnClickListener {
-            if (isRecording) return@setOnClickListener
+            if (isRecording || isTransitioningVideo) return@setOnClickListener
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                 CameraSelector.LENS_FACING_FRONT
             } else {
                 CameraSelector.LENS_FACING_BACK
             }
             it.animate().rotationBy(180f).setDuration(220).start()
-            bindCameraUseCases(videoOnlyMode = false)
+            bindPhotoUseCases()
         }
 
-        // Zoom Pills
         binding.btnZoomUW.setOnClickListener {
             val minZ = camera?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 0.6f
             camera?.cameraControl?.setZoomRatio(minZ)
@@ -492,12 +433,10 @@ class MainActivity : AppCompatActivity() {
             camera?.cameraControl?.setZoomRatio(2.0f.coerceAtMost(maxZ))
         }
 
-        // Gallery Thumbnail -> Open directly in system Gallery app
         binding.btnGallery.setOnClickListener {
             openLatestMediaInGallery()
         }
 
-        // Exposure Slider
         binding.evSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (!fromUser) return
@@ -552,7 +491,6 @@ class MainActivity : AppCompatActivity() {
             .build()
         cam.cameraControl.startFocusAndMetering(action)
 
-        // Animate focus ring cleanly even on first tap
         val halfRing = dpToPx(34).toFloat()
         binding.focusRing.apply {
             animate().cancel()
@@ -588,6 +526,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun takePhoto() {
         val capture = imageCapture ?: return
+        isCapturingPhoto = true
         triggerShutterFlash()
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(System.currentTimeMillis())
@@ -603,12 +542,12 @@ class MainActivity : AppCompatActivity() {
             contentValues
         ).build()
 
-        // Runs asynchronously on background executor so UI stays locked at 120Hz
         capture.takePicture(
             outputOptions,
             cameraExecutor,
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    runOnUiThread { isCapturingPhoto = false }
                     val savedUri = output.savedUri ?: return
                     lastMediaUri = savedUri
                     lastMediaMime = "image/jpeg"
@@ -617,6 +556,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onError(exc: ImageCaptureException) {
                     runOnUiThread {
+                        isCapturingPhoto = false
                         Toast.makeText(
                             this@MainActivity,
                             "Error al guardar foto: ${exc.message}",
@@ -629,21 +569,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startQuickVideoRecording() {
-        if (isVideoBoundSimultaneously && videoCapture != null) {
-            needsPhotoRestoreAfterVideo = false
-            beginRecorderSession()
-        } else {
-            // Rebind quickly to Preview + VideoCapture when HDR extension or HAL limits prevented simultaneous binding
-            needsPhotoRestoreAfterVideo = true
-            bindCameraUseCases(videoOnlyMode = true) {
+        isTransitioningVideo = true
+        lifecycleScope.launch {
+            try {
+                bindVideoUseCases()
+                delay(120)
                 beginRecorderSession()
+            } catch (e: Exception) {
+                isTransitioningVideo = false
+                Toast.makeText(
+                    this@MainActivity,
+                    "Error al iniciar video: ${e.message}",
+                    Toast.LENGTH_SHORT
+                ).show()
+                bindPhotoUseCases()
             }
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun beginRecorderSession() {
-        val vidCap = videoCapture ?: return
+        val vidCap = videoCapture ?: run {
+            isTransitioningVideo = false
+            return
+        }
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
         val contentValues = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "VID_$timestamp")
@@ -668,6 +617,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         isRecording = true
+        isTransitioningVideo = false
         updateRecordingUI(recording = true)
 
         activeRecording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
@@ -697,10 +647,7 @@ class MainActivity : AppCompatActivity() {
                         ).show()
                     }
 
-                    if (needsPhotoRestoreAfterVideo) {
-                        needsPhotoRestoreAfterVideo = false
-                        bindCameraUseCases(videoOnlyMode = false)
-                    }
+                    bindPhotoUseCases()
                 }
             }
         }
@@ -720,7 +667,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnFlipCamera.alpha = if (recording) 0.35f else 1f
         binding.btnQualityMode.alpha = if (recording) 0.35f else 1f
         binding.btnVideoQuality.alpha = if (recording) 0.35f else 1f
-        binding.btnShutter.alpha = if (recording && imageCapture == null) 0.35f else 1f
+        binding.btnShutter.alpha = if (recording) 0.35f else 1f
     }
 
     private fun updateFlashIcon() {
@@ -732,13 +679,13 @@ class MainActivity : AppCompatActivity() {
         binding.btnFlash.setImageResource(icon)
     }
 
-    private fun updateQualityPillUI(vendorHdrActive: Boolean) {
-        if (useHdrQualityMode) {
-            binding.btnQualityMode.text = if (vendorHdrActive) "HDR" else "HQ"
+    private fun updateQualityPillUI() {
+        if (useMaxQualityMode) {
+            binding.btnQualityMode.text = "HQ"
             binding.btnQualityMode.setBackgroundResource(R.drawable.bg_pill_active)
             binding.btnQualityMode.setTextColor(ContextCompat.getColor(this, R.color.accent_gold))
         } else {
-            binding.btnQualityMode.text = "ZSL"
+            binding.btnQualityMode.text = "FAST"
             binding.btnQualityMode.setBackgroundResource(R.drawable.bg_pill)
             binding.btnQualityMode.setTextColor(ContextCompat.getColor(this, R.color.white))
         }
@@ -814,7 +761,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (_: Exception) {
-                // Ignore if no previous media exists
             }
         }
     }
@@ -861,7 +807,7 @@ class MainActivity : AppCompatActivity() {
             KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> {
                 if (isRecording) {
                     stopVideoRecording()
-                } else {
+                } else if (!isTransitioningVideo && !isCapturingPhoto) {
                     animateShutterButton()
                     takePhoto()
                 }
