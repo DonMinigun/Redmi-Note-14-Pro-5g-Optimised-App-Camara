@@ -12,6 +12,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Locate Gradle project directory
+        id: locate
+        run: |
+          SETTINGS_PATH=$(find . -maxdepth 3 -name "settings.gradle.kts" | head -n 1)
+          if [ -z "$SETTINGS_PATH" ]; then
+            echo "ERROR: No se encontro settings.gradle.kts en el repositorio."
+            ls -la
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$SETTINGS_PATH")
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Proyecto encontrado en: $PROJECT_DIR"
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -27,10 +40,12 @@ jobs:
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
 
       - name: Build optimized Release APK
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: gradle assembleRelease --no-daemon
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk FastCam-v1.0.0.apk
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/FastCam-v1.0.0.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
