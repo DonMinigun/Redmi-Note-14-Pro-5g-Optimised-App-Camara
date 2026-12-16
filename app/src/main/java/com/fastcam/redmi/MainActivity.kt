@@ -8,6 +8,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.os.Build
@@ -80,7 +81,7 @@ class MainActivity : AppCompatActivity() {
 
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var flashMode = ImageCapture.FLASH_MODE_OFF
-    private var useMaxQualityMode = false
+    private var useMaxQualityMode = true
     private var videoProfile = VideoProfile.FHD_30
 
     private var isCapturingPhoto = false
@@ -91,6 +92,7 @@ class MainActivity : AppCompatActivity() {
     private var lastMediaMime: String = "image/jpeg"
     private var currentRotation = Surface.ROTATION_0
     private var evHideJob: Job? = null
+    private var lastAppliedVendorTags: List<String> = emptyList()
 
     enum class VideoProfile(val label: String, val quality: Quality) {
         FHD_30("1080p 30", Quality.FHD),
@@ -232,10 +234,58 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun getActiveCameraRequestKeys(): Map<String, CaptureRequest.Key<*>> {
+        return try {
+            val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val targetId = if (lensFacing == CameraSelector.LENS_FACING_BACK) "0" else "1"
+            val chars = manager.getCameraCharacteristics(targetId)
+            chars.availableCaptureRequestKeys.orEmpty().associateBy { it.name }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
     /**
-     * Modo Foto: estrictamente 2 flujos (Preview + ImageCapture), sin ZSL privado
-     * ni overrides HIGH_QUALITY en el flujo repetitivo que bloquean MediaTek CamHAL3.
+     * Aplica llaves propietarias de MediaTek/Xiaomi comparando el tipo exacto contra
+     * CaptureRequest.Key.equals() para evitar desajustes Int / Int[] / Byte / Byte[].
      */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun applyVendorTagSafe(
+        extender: Camera2Interop.Extender<*>,
+        keysByName: Map<String, CaptureRequest.Key<*>>,
+        name: String,
+        value: Int,
+        appliedLog: MutableList<String>
+    ) {
+        val actualKey = keysByName[name] ?: return
+        try {
+            val intKey = CaptureRequest.Key(name, Int::class.javaObjectType)
+            val intArrKey = CaptureRequest.Key(name, IntArray::class.java)
+            val byteKey = CaptureRequest.Key(name, Byte::class.javaObjectType)
+            val byteArrKey = CaptureRequest.Key(name, ByteArray::class.java)
+
+            when (actualKey) {
+                intKey -> {
+                    extender.setCaptureRequestOption(intKey, value)
+                    appliedLog.add("$name=$value (Int)")
+                }
+                intArrKey -> {
+                    extender.setCaptureRequestOption(intArrKey, intArrayOf(value))
+                    appliedLog.add("$name=[$value] (Int[])")
+                }
+                byteKey -> {
+                    extender.setCaptureRequestOption(byteKey, value.toByte())
+                    appliedLog.add("$name=$value (Byte)")
+                }
+                byteArrKey -> {
+                    extender.setCaptureRequestOption(byteArrKey, byteArrayOf(value.toByte()))
+                    appliedLog.add("$name=[$value] (Byte[])")
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     @OptIn(ExperimentalCamera2Interop::class)
     private fun bindPhotoUseCases() {
         val provider = cameraProvider ?: return
@@ -262,39 +312,92 @@ class MainActivity : AppCompatActivity() {
             it.surfaceProvider = binding.previewView.surfaceProvider
         }
 
+        val appliedLog = mutableListOf<String>()
+        val imgCap = buildImageCapture(
+            photoResSelector = photoResSelector,
+            enableVendorTuning = useMaxQualityMode,
+            appliedLog = appliedLog
+        )
+
+        provider.unbindAll()
+        videoCapture = null
+        imageCapture = imgCap
+
+        camera = try {
+            lastAppliedVendorTags = appliedLog
+            provider.bindToLifecycle(this, selector, preview, imgCap)
+        } catch (_: Exception) {
+            val fallbackLog = mutableListOf("Fallback: standard pipeline")
+            val safeImgCap = buildImageCapture(
+                photoResSelector = photoResSelector,
+                enableVendorTuning = false,
+                appliedLog = fallbackLog
+            )
+            imageCapture = safeImgCap
+            lastAppliedVendorTags = fallbackLog
+            provider.bindToLifecycle(this, selector, preview, safeImgCap)
+        }
+
+        updateQualityPillUI()
+        observeCameraZoomAndEv()
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun buildImageCapture(
+        photoResSelector: ResolutionSelector,
+        enableVendorTuning: Boolean,
+        appliedLog: MutableList<String>
+    ): ImageCapture {
         val captureMode = if (useMaxQualityMode) {
             ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
         } else {
             ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
         }
 
-        val imageCaptureBuilder = ImageCapture.Builder()
+        val builder = ImageCapture.Builder()
             .setCaptureMode(captureMode)
             .setFlashMode(flashMode)
-            .setJpegQuality(97)
+            .setJpegQuality(98)
             .setTargetRotation(currentRotation)
             .setResolutionSelector(photoResSelector)
 
+        val ext = Camera2Interop.Extender(builder)
         if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-            Camera2Interop.Extender(imageCaptureBuilder).setCaptureRequestOption(
+            ext.setCaptureRequestOption(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
             )
         }
-        val imgCap = imageCaptureBuilder.build()
 
-        provider.unbindAll()
-        videoCapture = null
-        imageCapture = imgCap
-        camera = provider.bindToLifecycle(this, selector, preview, imgCap)
+        if (enableVendorTuning) {
+            ext.setCaptureRequestOption(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            )
+            ext.setCaptureRequestOption(
+                CaptureRequest.EDGE_MODE,
+                CaptureRequest.EDGE_MODE_HIGH_QUALITY
+            )
+            ext.setCaptureRequestOption(
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+            )
+            ext.setCaptureRequestOption(
+                CaptureRequest.TONEMAP_MODE,
+                CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+            )
 
-        updateQualityPillUI()
-        observeCameraZoomAndEv()
+            val keys = getActiveCameraRequestKeys()
+            applyVendorTagSafe(ext, keys, "com.mediatek.mfnrfeature.mfbmode", 255, appliedLog)
+            applyVendorTagSafe(ext, keys, "com.mediatek.hdrfeature.hdrMode", 2, appliedLog)
+            applyVendorTagSafe(ext, keys, "com.mediatek.nrfeature.3dnrmode", 1, appliedLog)
+            applyVendorTagSafe(ext, keys, "com.mediatek.control.capture.singleYuvNr.mode", 1, appliedLog)
+            applyVendorTagSafe(ext, keys, "com.xiaomi.algo.depurpleEnable", 1, appliedLog)
+        }
+
+        return builder.build()
     }
 
-    /**
-     * Modo Video: estrictamente 2 flujos (Preview + VideoCapture) para evitar bloqueos del HAL.
-     */
     @OptIn(ExperimentalCamera2Interop::class)
     private fun bindVideoUseCases() {
         val provider = cameraProvider ?: return
@@ -305,12 +408,18 @@ class MainActivity : AppCompatActivity() {
         val previewBuilder = Preview.Builder()
             .setTargetRotation(currentRotation)
 
+        val previewExt = Camera2Interop.Extender(previewBuilder)
         if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-            Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(
+            previewExt.setCaptureRequestOption(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
             )
         }
+        val keys = getActiveCameraRequestKeys()
+        val videoTags = mutableListOf<String>()
+        applyVendorTagSafe(previewExt, keys, "com.mediatek.eisfeature.eismode", 1, videoTags)
+        applyVendorTagSafe(previewExt, keys, "com.mediatek.eisfeature.previeweis", 1, videoTags)
+
         val preview = previewBuilder.build().also {
             it.surfaceProvider = binding.previewView.surfaceProvider
         }
@@ -681,7 +790,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateQualityPillUI() {
         if (useMaxQualityMode) {
-            binding.btnQualityMode.text = "HQ"
+            binding.btnQualityMode.text = "HQ+"
             binding.btnQualityMode.setBackgroundResource(R.drawable.bg_pill_active)
             binding.btnQualityMode.setTextColor(ContextCompat.getColor(this, R.color.accent_gold))
         } else {
@@ -785,7 +894,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDiagnosticsDialog() {
-        val report = CameraDiagnostics.buildReport(
+        val activeTagsHeader = buildString {
+            appendLine("=== Active HQ+ Vendor Tags ===")
+            if (lastAppliedVendorTags.isEmpty()) {
+                appendLine("(none - FAST mode or unsupported)")
+            } else {
+                lastAppliedVendorTags.forEach { appendLine("  $it") }
+            }
+            appendLine()
+        }
+        val report = activeTagsHeader + CameraDiagnostics.buildReport(
             context = this,
             extensionsManager = extensionsManager,
             activeCameraInfo = camera?.cameraInfo
