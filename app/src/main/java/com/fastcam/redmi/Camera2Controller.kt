@@ -10,6 +10,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
@@ -30,7 +31,10 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -76,19 +80,28 @@ class Camera2Controller(
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
-    private var cameraExecutor = Executors.newSingleThreadExecutor()
+
+    // Serializa TODOS los callbacks de SessionConfiguration en cameraHandler (cero carreras entre hilos)
+    private val handlerExecutor = Executor { command ->
+        cameraHandler?.post(command)
+    }
 
     private var cameraDevice: CameraDevice? = null
+    private var openingCameraId: String? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
+
+    // Contadores de generación para ignorar callbacks obsoletos de sesiones cerradas
+    private var openGeneration: Int = 0
+    private var sessionGeneration: Int = 0
+    private var lastFixedSurfaceSize: Size? = null
 
     private var mediaRecorder: MediaRecorder? = null
     private var videoPfd: ParcelFileDescriptor? = null
     private var currentVideoUri: Uri? = null
     private var recordingStartTimeMs: Long = 0L
 
-    // Active state
     var activeCameraId: String = "0"
         private set
     var mode: CaptureMode = CaptureMode.PHOTO
@@ -107,12 +120,11 @@ class Camera2Controller(
     private var currentZoomRatio: Float = 1.0f
     private var currentEvIndex: Int = 0
     private var deviceOrientationDegrees: Int = 0
-    private var surfaceReady: Boolean = false
-    private var isStarted: Boolean = false
+    @Volatile private var surfaceReady: Boolean = false
+    @Volatile private var isStarted: Boolean = false
     private var isCapturingPhoto: Boolean = false
     private var pendingQuickVideoStart: Boolean = false
 
-    // Active characteristics cache
     private var activeCharacteristics: CameraCharacteristics? = null
     private var activePhotoSize: Size = Size(4080, 3060)
     private var activePreviewSize: Size = Size(1440, 1080)
@@ -125,11 +137,9 @@ class Camera2Controller(
     private var maxZoom: Float = 10.0f
     private var evRange: Range<Int> = Range(0, 0)
 
-    // Diagnostics log
     private var lastAppliedSessionTags: List<String> = emptyList()
     private var lastAppliedCaptureTags: List<String> = emptyList()
 
-    // Precapture state for flash photos
     private var waitingForPrecapture: Boolean = false
     private var precaptureTimeoutRunnable: Runnable? = null
 
@@ -146,7 +156,11 @@ class Camera2Controller(
         override fun surfaceCreated(holder: SurfaceHolder) {
             surfaceReady = true
             if (isStarted) {
-                openCameraInternal(activeCameraId)
+                cameraHandler?.post {
+                    if (isStarted && cameraDevice == null && openingCameraId == null) {
+                        openCameraOnHandler(activeCameraId)
+                    }
+                }
             }
         }
 
@@ -156,6 +170,7 @@ class Camera2Controller(
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             surfaceReady = false
+            lastFixedSurfaceSize = null
             closeCameraSync()
         }
     }
@@ -170,8 +185,10 @@ class Camera2Controller(
             cameraThread = HandlerThread("FastCam-Camera2").also { it.start() }
             cameraHandler = Handler(cameraThread!!.looper)
         }
-        if (surfaceReady && cameraDevice == null) {
-            openCameraInternal(activeCameraId)
+        cameraHandler?.post {
+            if (isStarted && surfaceReady && cameraDevice == null && openingCameraId == null) {
+                openCameraOnHandler(activeCameraId)
+            }
         }
     }
 
@@ -193,7 +210,6 @@ class Camera2Controller(
     fun release() {
         stop()
         ioExecutor.shutdown()
-        cameraExecutor.shutdown()
     }
 
     fun updateDeviceOrientation(clockwiseDegrees: Int) {
@@ -201,30 +217,34 @@ class Camera2Controller(
     }
 
     fun switchLens(targetCameraId: String, initialZoom: Float = 1.0f) {
-        if (isRecording) return
-        val needReopen = targetCameraId != activeCameraId || cameraDevice == null
-        currentZoomRatio = initialZoom
-        currentEvIndex = 0
-        if (needReopen) {
-            activeCameraId = targetCameraId
-            if (isStarted && surfaceReady) {
-                openCameraInternal(targetCameraId)
+        cameraHandler?.post {
+            if (isRecording) return@post
+            val needReopen = targetCameraId != activeCameraId || (cameraDevice == null && openingCameraId != targetCameraId)
+            currentZoomRatio = initialZoom
+            currentEvIndex = 0
+            if (needReopen) {
+                activeCameraId = targetCameraId
+                if (isStarted && surfaceReady) {
+                    openCameraOnHandler(targetCameraId)
+                }
+            } else {
+                applyZoomOnHandler(initialZoom)
             }
-        } else {
-            setZoomRatio(initialZoom)
         }
     }
 
     fun setCaptureMode(newMode: CaptureMode, autoStartRecording: Boolean = false) {
-        if (isRecording) return
-        if (mode == newMode && !autoStartRecording) return
-        mode = newMode
-        pendingQuickVideoStart = autoStartRecording
-        if (isStarted && surfaceReady) {
-            if (cameraDevice != null) {
-                configurePreviewSizeAndSession()
-            } else {
-                openCameraInternal(activeCameraId)
+        cameraHandler?.post {
+            if (isRecording) return@post
+            if (mode == newMode && !autoStartRecording) return@post
+            mode = newMode
+            pendingQuickVideoStart = autoStartRecording
+            if (isStarted && surfaceReady) {
+                if (cameraDevice != null) {
+                    configurePreviewSizeAndSessionOnHandler()
+                } else if (openingCameraId == null) {
+                    openCameraOnHandler(activeCameraId)
+                }
             }
         }
     }
@@ -245,45 +265,55 @@ class Camera2Controller(
     }
 
     fun setHdrMode(newHdr: HdrMode) {
-        if (hdrMode == newHdr || isRecording) return
-        hdrMode = newHdr
-        if (mode == CaptureMode.PHOTO && cameraDevice != null) {
-            configurePreviewSizeAndSession()
+        cameraHandler?.post {
+            if (hdrMode == newHdr || isRecording) return@post
+            hdrMode = newHdr
+            if (mode == CaptureMode.PHOTO && cameraDevice != null) {
+                configurePreviewSizeAndSessionOnHandler()
+            }
         }
     }
 
     fun setHqPlusEnabled(enabled: Boolean) {
-        if (hqPlusEnabled == enabled || isRecording) return
-        hqPlusEnabled = enabled
-        if (mode == CaptureMode.PHOTO && cameraDevice != null) {
-            configurePreviewSizeAndSession()
+        cameraHandler?.post {
+            if (hqPlusEnabled == enabled || isRecording) return@post
+            hqPlusEnabled = enabled
+            if (mode == CaptureMode.PHOTO && cameraDevice != null) {
+                configurePreviewSizeAndSessionOnHandler()
+            }
         }
     }
 
     fun setVideoProfile(profile: VideoProfile) {
-        if (videoProfile == profile || isRecording) return
-        videoProfile = profile
-        if (mode == CaptureMode.VIDEO && cameraDevice != null) {
-            configurePreviewSizeAndSession()
+        cameraHandler?.post {
+            if (videoProfile == profile || isRecording) return@post
+            videoProfile = profile
+            if (mode == CaptureMode.VIDEO && cameraDevice != null) {
+                configurePreviewSizeAndSessionOnHandler()
+            }
         }
     }
 
     fun setZoomRatio(ratio: Float) {
+        cameraHandler?.post {
+            applyZoomOnHandler(ratio)
+        }
+    }
+
+    private fun applyZoomOnHandler(ratio: Float) {
         val clamped = ratio.coerceIn(minZoom, maxZoom)
         currentZoomRatio = clamped
-        cameraHandler?.post {
-            val builder = previewRequestBuilder ?: return@post
-            applyZoomToBuilder(builder, clamped)
-            updateRepeatingRequestSafe()
-        }
+        val builder = previewRequestBuilder ?: return
+        applyZoomToBuilder(builder, clamped)
+        updateRepeatingRequestSafe()
     }
 
     fun getCurrentZoomRatio(): Float = currentZoomRatio
 
     fun setExposureCompensation(evIndex: Int) {
-        val clamped = evIndex.coerceIn(evRange.lower, evRange.upper)
-        currentEvIndex = clamped
         cameraHandler?.post {
+            val clamped = evIndex.coerceIn(evRange.lower, evRange.upper)
+            currentEvIndex = clamped
             val builder = previewRequestBuilder ?: return@post
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clamped)
             updateRepeatingRequestSafe()
@@ -297,11 +327,12 @@ class Camera2Controller(
             val builder = previewRequestBuilder ?: return@post
             val chars = activeCharacteristics ?: return@post
             val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+            val previewSurface = surfaceView.holder.surface
+            if (!previewSurface.isValid) return@post
 
             val normX = (touchX / viewWidth.toFloat()).coerceIn(0f, 1f)
             val normY = (touchY / viewHeight.toFloat()).coerceIn(0f, 1f)
 
-            // Map portrait view coordinates to landscape sensor coordinates
             val sensorNormX: Float
             val sensorNormY: Float
             if (sensorOrientation == 270) {
@@ -336,7 +367,7 @@ class Camera2Controller(
 
             try {
                 val triggerBuilder = cameraDevice?.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW) ?: return@post
-                triggerBuilder.addTarget(surfaceView.holder.surface)
+                triggerBuilder.addTarget(previewSurface)
                 copyCommonPreviewSettings(triggerBuilder)
                 if (maxAf > 0) triggerBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
                 if (maxAe > 0) triggerBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
@@ -346,7 +377,6 @@ class Camera2Controller(
             } catch (_: Exception) {
             }
 
-            // Return smoothly to continuous AF after 4s
             cameraHandler?.removeCallbacks(resetFocusRunnable)
             cameraHandler?.postDelayed(resetFocusRunnable, 4000)
         }
@@ -370,9 +400,8 @@ class Camera2Controller(
     }
 
     fun takePhoto() {
-        if (mode != CaptureMode.PHOTO || isRecording) return
         cameraHandler?.post {
-            if (isCapturingPhoto) return@post
+            if (mode != CaptureMode.PHOTO || isRecording || isCapturingPhoto) return@post
             val device = cameraDevice ?: return@post
             val session = captureSession ?: return@post
             val reader = imageReader ?: return@post
@@ -390,81 +419,100 @@ class Camera2Controller(
 
     fun startVideoRecording() {
         cameraHandler?.post {
-            if (isRecording) return@post
-            val device = cameraDevice ?: return@post
-            val previewSurface = surfaceView.holder.surface
-            if (!previewSurface.isValid) return@post
+            startVideoRecordingOnHandler()
+        }
+    }
 
-            try {
-                closeSessionOnly()
-                val (recorder, pfd, uri) = prepareMediaRecorder()
-                mediaRecorder = recorder
-                videoPfd = pfd
-                currentVideoUri = uri
+    private fun startVideoRecordingOnHandler() {
+        if (isRecording || !isStarted || !surfaceReady) return
+        val device = cameraDevice ?: return
+        val previewSurface = surfaceView.holder.surface
+        if (!previewSurface.isValid) return
 
-                val recordSurface = recorder.surface
-                val outputs = listOf(OutputConfiguration(previewSurface), OutputConfiguration(recordSurface))
-                val sessionTags = mutableListOf<String>()
+        try {
+            closeSessionOnly()
+            val generation = ++sessionGeneration
 
-                val sessionParams = buildSessionParameters(
-                    device = device,
-                    forVideo = true,
-                    enableVendorParams = true,
-                    appliedLog = sessionTags
-                )
+            val (recorder, pfd, uri) = prepareMediaRecorder()
+            mediaRecorder = recorder
+            videoPfd = pfd
+            currentVideoUri = uri
 
-                val callback = object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        captureSession = session
-                        lastAppliedSessionTags = sessionTags
-                        try {
-                            val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-                            reqBuilder.addTarget(previewSurface)
-                            reqBuilder.addTarget(recordSurface)
-                            configureVideoRequest(reqBuilder, enableVendorTags = true)
-                            previewRequestBuilder = reqBuilder
+            val recordSurface = recorder.surface
+            val outputs = listOf(OutputConfiguration(previewSurface), OutputConfiguration(recordSurface))
+            val sessionTags = mutableListOf<String>()
 
-                            session.setRepeatingRequest(reqBuilder.build(), null, cameraHandler)
-                            recorder.start()
-                            isRecording = true
-                            recordingStartTimeMs = System.currentTimeMillis()
-                            listener.onVideoStarted()
-                        } catch (e: Exception) {
-                            cleanupFailedRecording("Error iniciando grabación: ${e.message}")
-                            configurePreviewSizeAndSession()
-                        }
+            val sessionParams = buildSessionParameters(
+                device = device,
+                forVideo = true,
+                enableVendorParams = true,
+                appliedLog = sessionTags
+            )
+
+            val callback = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    if (generation != sessionGeneration || cameraDevice != device || !isStarted || !surfaceReady) {
+                        safeCloseSession(session)
+                        return
                     }
+                    captureSession = session
+                    lastAppliedSessionTags = sessionTags
+                    try {
+                        val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                        reqBuilder.addTarget(previewSurface)
+                        reqBuilder.addTarget(recordSurface)
+                        configureVideoRequest(reqBuilder, enableVendorTags = true)
+                        previewRequestBuilder = reqBuilder
 
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        // Retry cleanly without HFPS/vendor session params (fallback to 30fps)
-                        retryVideoSessionFallback(device, previewSurface, recordSurface)
+                        session.setRepeatingRequest(reqBuilder.build(), null, cameraHandler)
+                        recorder.start()
+                        isRecording = true
+                        recordingStartTimeMs = System.currentTimeMillis()
+                        listener.onVideoStarted()
+                    } catch (e: IllegalStateException) {
+                        cleanupFailedRecording(notifyError = false, reason = e.message ?: "")
+                    } catch (e: Exception) {
+                        cleanupFailedRecording(notifyError = true, reason = "Error iniciando grabación: ${e.message}")
+                        configurePreviewSizeAndSessionOnHandler()
                     }
                 }
 
-                val config = SessionConfiguration(
-                    SessionConfiguration.SESSION_REGULAR,
-                    outputs,
-                    cameraExecutor,
-                    callback
-                )
-                config.sessionParameters = sessionParams
-                device.createCaptureSession(config)
-            } catch (e: Exception) {
-                cleanupFailedRecording("Error preparando video: ${e.message}")
-                configurePreviewSizeAndSession()
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    if (generation != sessionGeneration || cameraDevice != device || !isStarted || !surfaceReady) {
+                        return
+                    }
+                    retryVideoSessionFallback(device, previewSurface, recordSurface, generation)
+                }
             }
+
+            val config = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                outputs,
+                handlerExecutor,
+                callback
+            )
+            config.sessionParameters = sessionParams
+            device.createCaptureSession(config)
+        } catch (e: Exception) {
+            cleanupFailedRecording(notifyError = true, reason = "Error preparando video: ${e.message}")
+            configurePreviewSizeAndSessionOnHandler()
         }
     }
 
     private fun retryVideoSessionFallback(
         device: CameraDevice,
         previewSurface: Surface,
-        recordSurface: Surface
+        recordSurface: Surface,
+        generation: Int
     ) {
         try {
             val outputs = listOf(OutputConfiguration(previewSurface), OutputConfiguration(recordSurface))
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
+                    if (generation != sessionGeneration || cameraDevice != device || !isStarted || !surfaceReady) {
+                        safeCloseSession(session)
+                        return
+                    }
                     captureSession = session
                     lastAppliedSessionTags = listOf("Video Fallback: standard 30fps")
                     try {
@@ -479,27 +527,30 @@ class Camera2Controller(
                         isRecording = true
                         recordingStartTimeMs = System.currentTimeMillis()
                         listener.onVideoStarted()
+                    } catch (e: IllegalStateException) {
+                        cleanupFailedRecording(notifyError = false, reason = e.message ?: "")
                     } catch (e: Exception) {
-                        cleanupFailedRecording("Error de grabación: ${e.message}")
-                        configurePreviewSizeAndSession()
+                        cleanupFailedRecording(notifyError = true, reason = "Error de grabación: ${e.message}")
+                        configurePreviewSizeAndSessionOnHandler()
                     }
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    cleanupFailedRecording("No se pudo configurar sesión de video")
-                    configurePreviewSizeAndSession()
+                    if (generation != sessionGeneration) return
+                    cleanupFailedRecording(notifyError = true, reason = "No se pudo configurar sesión de video")
+                    configurePreviewSizeAndSessionOnHandler()
                 }
             }
             val config = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
                 outputs,
-                cameraExecutor,
+                handlerExecutor,
                 callback
             )
             device.createCaptureSession(config)
         } catch (e: Exception) {
-            cleanupFailedRecording("Error de video: ${e.message}")
-            configurePreviewSizeAndSession()
+            cleanupFailedRecording(notifyError = true, reason = "Error de video: ${e.message}")
+            configurePreviewSizeAndSessionOnHandler()
         }
     }
 
@@ -512,7 +563,7 @@ class Camera2Controller(
                 mode = CaptureMode.PHOTO
                 listener.onModeChanged(CaptureMode.PHOTO)
                 if (isStarted && surfaceReady && cameraDevice != null) {
-                    configurePreviewSizeAndSession()
+                    configurePreviewSizeAndSessionOnHandler()
                 }
             }
         }
@@ -527,60 +578,60 @@ class Camera2Controller(
     private fun stopRecordingInternal(reopenPreview: Boolean, switchBackToPhoto: Boolean) {
         if (!isRecording) return
         isRecording = false
-            val elapsed = System.currentTimeMillis() - recordingStartTimeMs
-            val savedUri = currentVideoUri
+        val elapsed = System.currentTimeMillis() - recordingStartTimeMs
+        val savedUri = currentVideoUri
 
-            try {
-                captureSession?.stopRepeating()
-                captureSession?.abortCaptures()
-            } catch (_: Exception) {
+        try {
+            captureSession?.stopRepeating()
+            captureSession?.abortCaptures()
+        } catch (_: Exception) {
+        }
+
+        var stopSuccess = false
+        try {
+            if (elapsed >= 450) {
+                mediaRecorder?.stop()
+                stopSuccess = true
             }
+        } catch (_: Exception) {
+            stopSuccess = false
+        }
 
-            var stopSuccess = false
-            try {
-                if (elapsed >= 450) {
-                    mediaRecorder?.stop()
-                    stopSuccess = true
-                }
-            } catch (_: Exception) {
-                stopSuccess = false
-            }
+        try {
+            mediaRecorder?.reset()
+            mediaRecorder?.release()
+        } catch (_: Exception) {
+        }
+        mediaRecorder = null
 
-            try {
-                mediaRecorder?.reset()
-                mediaRecorder?.release()
-            } catch (_: Exception) {
-            }
-            mediaRecorder = null
+        try {
+            videoPfd?.close()
+        } catch (_: Exception) {
+        }
+        videoPfd = null
+        currentVideoUri = null
 
-            try {
-                videoPfd?.close()
-            } catch (_: Exception) {
-            }
-            videoPfd = null
-            currentVideoUri = null
-
-            if (stopSuccess && savedUri != null) {
-                ioExecutor.execute {
-                    try {
-                        val values = ContentValues().apply {
-                            put(MediaStore.Video.Media.IS_PENDING, 0)
-                        }
-                        context.contentResolver.update(savedUri, values, null, null)
-                        listener.onVideoSaved(savedUri)
-                    } catch (e: Exception) {
-                        listener.onVideoError("Error finalizando video: ${e.message}")
+        if (stopSuccess && savedUri != null) {
+            ioExecutor.execute {
+                try {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Video.Media.IS_PENDING, 0)
                     }
+                    context.contentResolver.update(savedUri, values, null, null)
+                    listener.onVideoSaved(savedUri)
+                } catch (e: Exception) {
+                    listener.onVideoError("Error finalizando video: ${e.message}")
                 }
-            } else if (savedUri != null) {
-                ioExecutor.execute {
-                    try {
-                        context.contentResolver.delete(savedUri, null, null)
-                    } catch (_: Exception) {
-                    }
-                }
-                listener.onVideoError("Video muy corto")
             }
+        } else if (savedUri != null) {
+            ioExecutor.execute {
+                try {
+                    context.contentResolver.delete(savedUri, null, null)
+                } catch (_: Exception) {
+                }
+            }
+            listener.onVideoError("Video muy corto")
+        }
 
         if (switchBackToPhoto) {
             mode = CaptureMode.PHOTO
@@ -588,11 +639,11 @@ class Camera2Controller(
         }
 
         if (reopenPreview && isStarted && surfaceReady && cameraDevice != null) {
-            configurePreviewSizeAndSession()
+            configurePreviewSizeAndSessionOnHandler()
         }
     }
 
-    private fun cleanupFailedRecording(reason: String) {
+    private fun cleanupFailedRecording(notifyError: Boolean, reason: String) {
         isRecording = false
         try {
             mediaRecorder?.reset()
@@ -615,55 +666,74 @@ class Camera2Controller(
                 }
             }
         }
-        listener.onVideoError(reason)
+        if (notifyError) {
+            listener.onVideoError(reason)
+        }
     }
 
     @SuppressLint("MissingPermission")
-    private fun openCameraInternal(cameraId: String) {
-        cameraHandler?.post {
-            closeCameraOnly()
-            try {
-                val chars = cameraManager.getCameraCharacteristics(cameraId)
-                cacheCharacteristics(cameraId, chars)
+    private fun openCameraOnHandler(cameraId: String) {
+        if (!isStarted || !surfaceReady) return
+        closeCameraOnly()
+        val generation = ++openGeneration
+        openingCameraId = cameraId
 
-                cameraManager.openCamera(
-                    cameraId,
-                    object : CameraDevice.StateCallback() {
-                        override fun onOpened(device: CameraDevice) {
-                            cameraDevice = device
-                            configurePreviewSizeAndSession()
-                        }
+        try {
+            val chars = cameraManager.getCameraCharacteristics(cameraId)
+            cacheCharacteristics(cameraId, chars)
 
-                        override fun onDisconnected(device: CameraDevice) {
-                            device.close()
-                            if (cameraDevice == device) cameraDevice = null
+            cameraManager.openCamera(
+                cameraId,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(device: CameraDevice) {
+                        if (generation != openGeneration || !isStarted) {
+                            try { device.close() } catch (_: Exception) {}
+                            return
                         }
+                        openingCameraId = null
+                        cameraDevice = device
+                        configurePreviewSizeAndSessionOnHandler()
+                    }
 
-                        override fun onError(device: CameraDevice, error: Int) {
-                            device.close()
-                            if (cameraDevice == device) cameraDevice = null
-                            if (cameraId == "2") {
-                                // Ultra-wide blocked by HAL -> fallback cleanly to main camera
-                                activeCameraId = "0"
-                                currentZoomRatio = 1.0f
-                                listener.onUltraWideUnavailable()
-                                openCameraInternal("0")
-                            } else {
-                                listener.onError("Error de cámara ($error)")
-                            }
+                    override fun onDisconnected(device: CameraDevice) {
+                        try { device.close() } catch (_: Exception) {}
+                        if (cameraDevice == device) {
+                            cameraDevice = null
+                            closeSessionOnly()
                         }
-                    },
-                    cameraHandler
-                )
-            } catch (e: Exception) {
-                if (cameraId == "2") {
-                    activeCameraId = "0"
-                    currentZoomRatio = 1.0f
-                    listener.onUltraWideUnavailable()
-                    openCameraInternal("0")
-                } else {
-                    listener.onError("No se pudo abrir cámara $cameraId: ${e.message}")
-                }
+                        if (openingCameraId == cameraId) openingCameraId = null
+                    }
+
+                    override fun onError(device: CameraDevice, error: Int) {
+                        try { device.close() } catch (_: Exception) {}
+                        if (cameraDevice == device) {
+                            cameraDevice = null
+                            closeSessionOnly()
+                        }
+                        if (openingCameraId == cameraId) openingCameraId = null
+                        if (generation != openGeneration || !isStarted) return
+
+                        if (cameraId == "2") {
+                            activeCameraId = "0"
+                            currentZoomRatio = 1.0f
+                            listener.onUltraWideUnavailable()
+                            openCameraOnHandler("0")
+                        } else {
+                            listener.onError("Error de cámara ($error)")
+                        }
+                    }
+                },
+                cameraHandler
+            )
+        } catch (e: Exception) {
+            openingCameraId = null
+            if (cameraId == "2") {
+                activeCameraId = "0"
+                currentZoomRatio = 1.0f
+                listener.onUltraWideUnavailable()
+                openCameraOnHandler("0")
+            } else {
+                listener.onError("No se pudo abrir cámara $cameraId: ${e.message}")
             }
         }
     }
@@ -689,7 +759,6 @@ class Camera2Controller(
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
-        // Pick largest 4:3 JPEG (or overall largest if no 4:3)
         activePhotoSize = jpegSizes
             .filter { abs(it.width.toFloat() / it.height.toFloat() - 4f / 3f) < 0.05f }
             .maxByOrNull { it.width.toLong() * it.height.toLong() }
@@ -706,146 +775,170 @@ class Camera2Controller(
         )
     }
 
-    private fun configurePreviewSizeAndSession() {
-        cameraHandler?.post {
-            val device = cameraDevice ?: return@post
-            val chars = activeCharacteristics ?: return@post
-            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@post
+    private fun configurePreviewSizeAndSessionOnHandler() {
+        val device = cameraDevice ?: return
+        val chars = activeCharacteristics ?: return
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
 
-            val previewSizes = map.getOutputSizes(SurfaceHolder::class.java)?.toList().orEmpty()
-            val targetRatio = if (mode == CaptureMode.VIDEO) 16f / 9f else 4f / 3f
-            val maxPreviewDim = if (mode == CaptureMode.VIDEO) 1920 else 1600
+        val previewSizes = map.getOutputSizes(SurfaceHolder::class.java)?.toList().orEmpty()
+        val targetRatio = if (mode == CaptureMode.VIDEO) 16f / 9f else 4f / 3f
+        val maxPreviewDim = if (mode == CaptureMode.VIDEO) 1920 else 1600
 
-            activePreviewSize = previewSizes
-                .filter { abs(it.width.toFloat() / it.height.toFloat() - targetRatio) < 0.06f }
-                .filter { it.width <= maxPreviewDim }
-                .maxByOrNull { it.width.toLong() * it.height.toLong() }
-                ?: previewSizes.firstOrNull()
-                ?: Size(1440, 1080)
+        activePreviewSize = previewSizes
+            .filter { abs(it.width.toFloat() / it.height.toFloat() - targetRatio) < 0.06f }
+            .filter { it.width <= maxPreviewDim }
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: previewSizes.firstOrNull()
+            ?: Size(1440, 1080)
 
-            if (mode == CaptureMode.VIDEO) {
-                val vidSizes = map.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
-                val desired = Size(videoProfile.width, videoProfile.height)
-                activeVideoSize = if (vidSizes.any { it.width == desired.width && it.height == desired.height }) {
-                    desired
-                } else {
-                    vidSizes
-                        .filter { abs(it.width.toFloat() / it.height.toFloat() - 16f / 9f) < 0.06f }
-                        .filter { it.width <= 1920 }
-                        .maxByOrNull { it.width.toLong() * it.height.toLong() }
-                        ?: Size(1920, 1080)
-                }
-                activeVideoFps = if (activeCameraId == "0" && videoProfile == VideoProfile.FHD_60 && activeVideoSize.width == 1920) {
-                    60
-                } else {
-                    30
-                }
+        if (mode == CaptureMode.VIDEO) {
+            val vidSizes = map.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
+            val desired = Size(videoProfile.width, videoProfile.height)
+            activeVideoSize = if (vidSizes.any { it.width == desired.width && it.height == desired.height }) {
+                desired
+            } else {
+                vidSizes
+                    .filter { abs(it.width.toFloat() / it.height.toFloat() - 16f / 9f) < 0.06f }
+                    .filter { it.width <= 1920 }
+                    .maxByOrNull { it.width.toLong() * it.height.toLong() }
+                    ?: Size(1920, 1080)
             }
+            activeVideoFps = if (activeCameraId == "0" && videoProfile == VideoProfile.FHD_60 && activeVideoSize.width == 1920) {
+                60
+            } else {
+                30
+            }
+        }
 
-            // Apply exact aspect ratio and Surface buffer size on Main thread
+        val generation = ++sessionGeneration
+        val desiredSize = activePreviewSize
+
+        if (lastFixedSurfaceSize == desiredSize) {
+            createIdlePreviewSessionOnHandler(device, generation, useVendorSessionParams = true)
+        } else {
             surfaceView.post {
-                // Portrait view ratio is height / width of landscape camera stream
-                surfaceView.setAspectRatio(activePreviewSize.height, activePreviewSize.width)
-                surfaceView.holder.setFixedSize(activePreviewSize.width, activePreviewSize.height)
-                createIdlePreviewSession(device, useVendorSessionParams = true)
+                if (!isStarted || !surfaceReady) return@post
+                surfaceView.setAspectRatio(desiredSize.height, desiredSize.width)
+                surfaceView.holder.setFixedSize(desiredSize.width, desiredSize.height)
+                lastFixedSurfaceSize = desiredSize
+                cameraHandler?.post {
+                    if (generation == sessionGeneration && cameraDevice == device && isStarted && surfaceReady) {
+                        createIdlePreviewSessionOnHandler(device, generation, useVendorSessionParams = true)
+                    }
+                }
             }
         }
     }
 
-    private fun createIdlePreviewSession(device: CameraDevice, useVendorSessionParams: Boolean) {
-        cameraHandler?.post {
-            val previewSurface = surfaceView.holder.surface
-            if (!previewSurface.isValid) return@post
+    private fun createIdlePreviewSessionOnHandler(
+        device: CameraDevice,
+        generation: Int,
+        useVendorSessionParams: Boolean
+    ) {
+        if (generation != sessionGeneration || cameraDevice != device || !isStarted || !surfaceReady) return
+        val previewSurface = surfaceView.holder.surface
+        if (!previewSurface.isValid) return
 
-            closeSessionOnly()
+        closeSessionOnly(incrementGeneration = false)
 
-            val outputs = mutableListOf(OutputConfiguration(previewSurface))
-            if (mode == CaptureMode.PHOTO) {
-                imageReader?.close()
-                imageReader = ImageReader.newInstance(
-                    activePhotoSize.width,
-                    activePhotoSize.height,
-                    ImageFormat.JPEG,
-                    3
-                ).apply {
-                    setOnImageAvailableListener({ reader ->
-                        val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                        val buffer = image.planes[0].buffer
-                        val bytes = ByteArray(buffer.remaining())
-                        buffer.get(bytes)
-                        image.close()
-                        saveJpegAsync(bytes)
-                    }, cameraHandler)
-                }
-                outputs.add(OutputConfiguration(imageReader!!.surface))
-            } else {
-                imageReader?.close()
-                imageReader = null
+        val outputs = mutableListOf(OutputConfiguration(previewSurface))
+        if (mode == CaptureMode.PHOTO) {
+            imageReader?.close()
+            imageReader = ImageReader.newInstance(
+                activePhotoSize.width,
+                activePhotoSize.height,
+                ImageFormat.JPEG,
+                3
+            ).apply {
+                setOnImageAvailableListener({ reader ->
+                    val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    val buffer = image.planes[0].buffer
+                    val bytes = ByteArray(buffer.remaining())
+                    buffer.get(bytes)
+                    image.close()
+                    saveJpegAsync(bytes)
+                }, cameraHandler)
             }
+            outputs.add(OutputConfiguration(imageReader!!.surface))
+        } else {
+            imageReader?.close()
+            imageReader = null
+        }
 
-            val sessionTags = mutableListOf<String>()
-            val sessionParams = buildSessionParameters(
-                device = device,
-                forVideo = (mode == CaptureMode.VIDEO),
-                enableVendorParams = useVendorSessionParams,
-                appliedLog = sessionTags
-            )
+        val sessionTags = mutableListOf<String>()
+        val sessionParams = buildSessionParameters(
+            device = device,
+            forVideo = (mode == CaptureMode.VIDEO),
+            enableVendorParams = useVendorSessionParams,
+            appliedLog = sessionTags
+        )
 
-            val callback = object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    if (cameraDevice != device) {
-                        session.close()
-                        return
+        val callback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                if (generation != sessionGeneration || cameraDevice != device || !isStarted || !surfaceReady) {
+                    safeCloseSession(session)
+                    return
+                }
+                if (!previewSurface.isValid) {
+                    safeCloseSession(session)
+                    return
+                }
+
+                captureSession = session
+                lastAppliedSessionTags = sessionTags
+                try {
+                    val template = if (mode == CaptureMode.VIDEO) {
+                        CameraDevice.TEMPLATE_RECORD
+                    } else {
+                        CameraDevice.TEMPLATE_PREVIEW
                     }
-                    captureSession = session
-                    lastAppliedSessionTags = sessionTags
-                    try {
-                        val template = if (mode == CaptureMode.VIDEO) {
-                            CameraDevice.TEMPLATE_RECORD
-                        } else {
-                            CameraDevice.TEMPLATE_PREVIEW
-                        }
-                        val builder = device.createCaptureRequest(template)
-                        builder.addTarget(previewSurface)
-                        copyCommonPreviewSettings(builder)
-                        if (mode == CaptureMode.VIDEO && useVendorSessionParams) {
-                            applyVideoPreviewVendorTags(builder)
-                        }
-                        previewRequestBuilder = builder
-                        session.setRepeatingRequest(builder.build(), captureCallback, cameraHandler)
+                    val builder = device.createCaptureRequest(template)
+                    builder.addTarget(previewSurface)
+                    copyCommonPreviewSettings(builder)
+                    if (mode == CaptureMode.VIDEO && useVendorSessionParams) {
+                        applyVideoPreviewVendorTags(builder)
+                    }
+                    previewRequestBuilder = builder
+                    session.setRepeatingRequest(builder.build(), captureCallback, cameraHandler)
 
-                        if (pendingQuickVideoStart && mode == CaptureMode.VIDEO) {
-                            pendingQuickVideoStart = false
-                            startVideoRecording()
-                        }
-                    } catch (e: Exception) {
+                    if (pendingQuickVideoStart && mode == CaptureMode.VIDEO) {
+                        pendingQuickVideoStart = false
+                        startVideoRecordingOnHandler()
+                    }
+                } catch (_: IllegalStateException) {
+                    // Sesión cerrada por transición concurrente -> se ignora limpiamente
+                } catch (e: Exception) {
+                    if (generation == sessionGeneration && isStarted) {
                         listener.onError("Error iniciando visor: ${e.message}")
                     }
                 }
-
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    if (useVendorSessionParams) {
-                        // Safe automatic retry without vendor session parameters
-                        createIdlePreviewSession(device, useVendorSessionParams = false)
-                    } else {
-                        listener.onError("No se pudo iniciar la sesión de cámara")
-                    }
-                }
             }
 
-            try {
-                val config = SessionConfiguration(
-                    SessionConfiguration.SESSION_REGULAR,
-                    outputs,
-                    cameraExecutor,
-                    callback
-                )
-                config.sessionParameters = sessionParams
-                device.createCaptureSession(config)
-            } catch (_: Exception) {
-                if (useVendorSessionParams) {
-                    createIdlePreviewSession(device, useVendorSessionParams = false)
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                if (generation != sessionGeneration || cameraDevice != device || !isStarted || !surfaceReady) {
+                    return
                 }
+                if (useVendorSessionParams) {
+                    createIdlePreviewSessionOnHandler(device, generation, useVendorSessionParams = false)
+                } else {
+                    listener.onError("No se pudo iniciar la sesión de cámara")
+                }
+            }
+        }
+
+        try {
+            val config = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                outputs,
+                handlerExecutor,
+                callback
+            )
+            config.sessionParameters = sessionParams
+            device.createCaptureSession(config)
+        } catch (_: IllegalStateException) {
+        } catch (_: Exception) {
+            if (useVendorSessionParams && generation == sessionGeneration && cameraDevice == device) {
+                createIdlePreviewSessionOnHandler(device, generation, useVendorSessionParams = false)
             }
         }
     }
@@ -891,9 +984,14 @@ class Camera2Controller(
         reader: ImageReader
     ) {
         try {
+            val previewSurface = surfaceView.holder.surface
+            if (!previewSurface.isValid) {
+                executeStillCapture(device, session, reader)
+                return
+            }
             waitingForPrecapture = true
             val precap = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-            precap.addTarget(surfaceView.holder.surface)
+            precap.addTarget(previewSurface)
             copyCommonPreviewSettings(precap)
             precap.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
             session.capture(precap.build(), captureCallback, cameraHandler)
@@ -901,7 +999,10 @@ class Camera2Controller(
             val timeout = Runnable {
                 if (waitingForPrecapture) {
                     waitingForPrecapture = false
-                    executeStillCapture(device, session, reader)
+                    val dev = cameraDevice ?: return@Runnable
+                    val ses = captureSession ?: return@Runnable
+                    val rdr = imageReader ?: return@Runnable
+                    executeStillCapture(dev, ses, rdr)
                 }
             }
             precaptureTimeoutRunnable = timeout
@@ -919,7 +1020,6 @@ class Camera2Controller(
     ) {
         try {
             val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-            // Target ONLY the JPEG ImageReader (never Preview Surface!) so MediaTek preview never freezes
             captureBuilder.addTarget(reader.surface)
 
             captureBuilder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
@@ -940,6 +1040,7 @@ class Camera2Controller(
             }
 
             val appliedTags = mutableListOf<String>()
+            val chars = activeCharacteristics
             if (hqPlusEnabled) {
                 captureBuilder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                 captureBuilder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
@@ -949,7 +1050,6 @@ class Camera2Controller(
                 )
                 captureBuilder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
 
-                val chars = activeCharacteristics
                 if (chars != null) {
                     val reqKeys = chars.availableCaptureRequestKeys.orEmpty().associateBy { it.name }
                     applyVendorTagSafe(captureBuilder, reqKeys, "com.mediatek.mfnrfeature.mfbmode", 255, appliedTags)
@@ -960,8 +1060,6 @@ class Camera2Controller(
                 }
             }
 
-            // Apply validated MediaTek HDR mode (3 = Auto, 1 = Forced, 0 = Off)
-            val chars = activeCharacteristics
             if (chars != null) {
                 val reqKeys = chars.availableCaptureRequestKeys.orEmpty().associateBy { it.name }
                 val validHdrVal = resolveSupportedHdrPhotoValue(chars, hdrMode)
@@ -984,7 +1082,7 @@ class Camera2Controller(
                     override fun onCaptureFailed(
                         session: CameraCaptureSession,
                         request: CaptureRequest,
-                        failure: android.hardware.camera2.CaptureFailure
+                        failure: CaptureFailure
                     ) {
                         isCapturingPhoto = false
                         listener.onPhotoError("Captura fallida (${failure.reason})")
@@ -992,6 +1090,8 @@ class Camera2Controller(
                 },
                 cameraHandler
             )
+        } catch (_: IllegalStateException) {
+            isCapturingPhoto = false
         } catch (e: Exception) {
             isCapturingPhoto = false
             listener.onPhotoError("Error al disparar: ${e.message}")
@@ -1252,9 +1352,6 @@ class Camera2Controller(
         }
     }
 
-    /**
-     * Official Android Camera2 JPEG_ORIENTATION formula.
-     */
     private fun computeJpegOrientation(): Int {
         val devRot = if (isFrontCamera) -deviceOrientationDegrees else deviceOrientationDegrees
         return (sensorOrientation + devRot + 360) % 360
@@ -1268,7 +1365,21 @@ class Camera2Controller(
         }
     }
 
-    private fun closeSessionOnly() {
+    private fun safeCloseSession(session: CameraCaptureSession) {
+        try {
+            session.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun closeSessionOnly(incrementGeneration: Boolean = true) {
+        if (incrementGeneration) sessionGeneration++
+        waitingForPrecapture = false
+        isCapturingPhoto = false
+        precaptureTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        precaptureTimeoutRunnable = null
+        cameraHandler?.removeCallbacks(resetFocusRunnable)
+
         try {
             captureSession?.close()
         } catch (_: Exception) {
@@ -1278,7 +1389,9 @@ class Camera2Controller(
     }
 
     private fun closeCameraOnly() {
-        closeSessionOnly()
+        openGeneration++
+        openingCameraId = null
+        closeSessionOnly(incrementGeneration = true)
         try {
             imageReader?.close()
         } catch (_: Exception) {
@@ -1294,13 +1407,13 @@ class Camera2Controller(
     private fun closeCameraSync() {
         val handler = cameraHandler
         if (handler != null && Thread.currentThread() != cameraThread) {
-            val latch = java.util.concurrent.CountDownLatch(1)
+            val latch = CountDownLatch(1)
             handler.post {
                 closeCameraOnly()
                 latch.countDown()
             }
             try {
-                latch.await(800, java.util.concurrent.TimeUnit.MILLISECONDS)
+                latch.await(800, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
             }
         } else {
