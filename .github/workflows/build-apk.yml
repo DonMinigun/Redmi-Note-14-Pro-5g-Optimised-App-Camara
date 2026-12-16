@@ -50,5 +50,5 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FastCam-v1.0.0-APK
-          path: FastCam-v1.0.0.apk
+          name: FastCam-v2.0.0-APK
+          path: FastCam-v2.0.0.apk
