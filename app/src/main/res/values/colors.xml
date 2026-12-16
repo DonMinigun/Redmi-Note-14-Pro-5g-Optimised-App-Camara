@@ -2,10 +2,11 @@
 <resources>
     <color name="black">#000000</color>
     <color name="white">#FFFFFF</color>
-    <color name="surface_glass">#66181818</color>
-    <color name="surface_glass_strong">#99141414</color>
-    <color name="accent_gold">#FFD54F</color>
-    <color name="record_red">#FF3B30</color>
-    <color name="text_secondary">#B3FFFFFF</color>
-    <color name="launcher_bg">#121212</color>
+    <color name="ios_yellow">#FFD60A</color>
+    <color name="ios_red">#FF3B30</color>
+    <color name="ios_pill_bg">#661C1C1E</color>
+    <color name="ios_circle_bg">#38FFFFFF</color>
+    <color name="ios_circle_dark">#78141416</color>
+    <color name="ios_text_muted">#B8FFFFFF</color>
+    <color name="launcher_bg">#111113</color>
 </resources>

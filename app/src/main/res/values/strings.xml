@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name">FastCam</string>
     <string name="perm_required">Se necesita permiso de cámara para usar FastCam.</string>
-    <string name="diag_title">Diagnóstico de Hardware (Camera2 / CameraX)</string>
+    <string name="diag_title">Diagnóstico Camera2 (FastCam v2.0)</string>
     <string name="diag_copy">Copiar reporte</string>
     <string name="diag_close">Cerrar</string>
     <string name="diag_copied">Reporte copiado al portapapeles</string>

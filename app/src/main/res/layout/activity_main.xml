@@ -6,281 +6,334 @@
     android:layout_height="match_parent"
     android:background="@color/black">
 
-    <!-- Hardware SurfaceView Preview (zero compositor latency) -->
-    <androidx.camera.view.PreviewView
-        android:id="@+id/previewView"
-        android:layout_width="0dp"
-        android:layout_height="0dp"
-        app:implementationMode="performance"
-        app:layout_constraintBottom_toTopOf="@id/bottomDock"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/topBar"
-        app:scaleType="fitCenter" />
-
-    <!-- Subtle shutter feedback flash -->
-    <View
-        android:id="@+id/shutterFlashView"
-        android:layout_width="0dp"
-        android:layout_height="0dp"
-        android:alpha="0"
-        android:background="@color/black"
-        android:clickable="false"
-        android:focusable="false"
-        app:layout_constraintBottom_toBottomOf="@id/previewView"
-        app:layout_constraintEnd_toEndOf="@id/previewView"
-        app:layout_constraintStart_toStartOf="@id/previewView"
-        app:layout_constraintTop_toTopOf="@id/previewView" />
-
-    <!-- Tap-to-focus indicator -->
-    <View
-        android:id="@+id/focusRing"
-        android:layout_width="68dp"
-        android:layout_height="68dp"
-        android:background="@drawable/bg_focus_ring"
-        android:visibility="gone"
-        app:layout_constraintStart_toStartOf="@id/previewView"
-        app:layout_constraintTop_toTopOf="@id/previewView" />
-
-    <!-- Exposure compensation slider (appears briefly on tap-to-focus) -->
-    <LinearLayout
-        android:id="@+id/evContainer"
-        android:layout_width="220dp"
-        android:layout_height="wrap_content"
-        android:layout_marginBottom="14dp"
-        android:background="@drawable/bg_pill"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingHorizontal="12dp"
-        android:paddingVertical="6dp"
-        android:visibility="gone"
-        app:layout_constraintBottom_toTopOf="@id/zoomBar"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent">
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="EV"
-            android:textColor="@color/accent_gold"
-            android:textSize="11sp"
-            android:textStyle="bold" />
-
-        <SeekBar
-            android:id="@+id/evSeekBar"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:layout_weight="1"
-            android:progressTint="@color/accent_gold"
-            android:thumbTint="@color/accent_gold" />
-    </LinearLayout>
-
-    <!-- Recording Timer Badge -->
-    <TextView
-        android:id="@+id/tvRecTimer"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
-        android:background="@drawable/bg_rec_badge"
-        android:paddingHorizontal="12dp"
-        android:paddingVertical="4dp"
-        android:text="00:00"
-        android:textColor="@color/white"
-        android:textSize="13sp"
-        android:textStyle="bold"
-        android:visibility="gone"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="@id/previewView" />
-
-    <!-- Top Minimalist Control Bar -->
-    <LinearLayout
+    <!-- Top iOS Minimalist Bar -->
+    <androidx.constraintlayout.widget.ConstraintLayout
         android:id="@+id/topBar"
         android:layout_width="0dp"
-        android:layout_height="56dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingHorizontal="16dp"
+        android:layout_height="52dp"
+        android:background="@color/black"
+        android:paddingHorizontal="18dp"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent">
 
-        <!-- Flash Button (Long-press opens Camera2/CameraX Diagnostics) -->
+        <!-- Flash Icon (Long-press opens Camera2 Diagnostics) -->
         <ImageButton
             android:id="@+id/btnFlash"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
-            android:background="@drawable/bg_circle_btn"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:background="@drawable/bg_ios_flash_off"
             android:contentDescription="Flash"
-            android:padding="8dp"
-            android:src="@drawable/ic_flash_auto" />
-
-        <View
-            android:layout_width="0dp"
-            android:layout_height="1dp"
-            android:layout_weight="1" />
-
-        <!-- Photo Mode Toggle: ZSL (instant) vs HDR/HQ (max detail) -->
-        <TextView
-            android:id="@+id/btnQualityMode"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:background="@drawable/bg_pill"
-            android:gravity="center"
-            android:paddingHorizontal="14dp"
-            android:text="ZSL"
-            android:textColor="@color/white"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-
-        <View
-            android:layout_width="10dp"
-            android:layout_height="1dp" />
-
-        <!-- Video Profile Toggle: 1080p 60 / 1080p 30 / 4K 30 -->
-        <TextView
-            android:id="@+id/btnVideoQuality"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:background="@drawable/bg_pill"
-            android:gravity="center"
-            android:paddingHorizontal="12dp"
-            android:text="1080p 60"
-            android:textColor="@color/white"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-    </LinearLayout>
-
-    <!-- Zoom Selector Pills -->
-    <LinearLayout
-        android:id="@+id/zoomBar"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginBottom="16dp"
-        android:background="@drawable/bg_pill"
-        android:gravity="center"
-        android:orientation="horizontal"
-        android:padding="4dp"
-        app:layout_constraintBottom_toBottomOf="@id/previewView"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent">
-
-        <TextView
-            android:id="@+id/btnZoomUW"
-            android:layout_width="40dp"
-            android:layout_height="30dp"
-            android:gravity="center"
-            android:text="0.6x"
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp"
-            android:textStyle="bold"
-            android:visibility="gone" />
-
-        <TextView
-            android:id="@+id/btnZoom1x"
-            android:layout_width="40dp"
-            android:layout_height="30dp"
-            android:background="@drawable/bg_pill_active"
-            android:gravity="center"
-            android:text="1x"
-            android:textColor="@color/accent_gold"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/btnZoom2x"
-            android:layout_width="40dp"
-            android:layout_height="30dp"
-            android:gravity="center"
-            android:text="2x"
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-    </LinearLayout>
-
-    <!-- Bottom Point-and-Shoot Dock -->
-    <androidx.constraintlayout.widget.ConstraintLayout
-        android:id="@+id/bottomDock"
-        android:layout_width="0dp"
-        android:layout_height="136dp"
-        android:background="@color/black"
-        android:paddingHorizontal="20dp"
-        app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent">
-
-        <!-- Gallery Thumbnail (Opens System Gallery) -->
-        <ImageView
-            android:id="@+id/btnGallery"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:background="@drawable/bg_circle_btn"
-            android:clipToOutline="true"
-            android:contentDescription="Galería"
-            android:scaleType="centerCrop"
-            android:src="@drawable/ic_photo_placeholder"
+            android:padding="6dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_ios_flash_off"
             app:layout_constraintBottom_toBottomOf="parent"
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toTopOf="parent" />
 
-        <!-- Primary Instant Photo Shutter -->
-        <FrameLayout
-            android:id="@+id/btnShutter"
-            android:layout_width="76dp"
-            android:layout_height="76dp"
-            android:background="@drawable/bg_shutter_outer"
-            android:clickable="true"
-            android:contentDescription="Tomar foto"
-            android:focusable="true"
+        <!-- iOS Red Recording Timer -->
+        <TextView
+            android:id="@+id/tvRecTimer"
+            android:layout_width="wrap_content"
+            android:layout_height="26dp"
+            android:background="@drawable/bg_ios_rec_timer"
+            android:fontFamily="sans-serif-medium"
+            android:gravity="center"
+            android:letterSpacing="0.06"
+            android:paddingHorizontal="10dp"
+            android:text="00:00"
+            android:textColor="@color/white"
+            android:textSize="14sp"
+            android:visibility="gone"
             app:layout_constraintBottom_toBottomOf="parent"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toTopOf="parent">
+            app:layout_constraintTop_toTopOf="parent" />
 
-            <View
-                android:id="@+id/shutterInner"
-                android:layout_width="60dp"
-                android:layout_height="60dp"
-                android:layout_gravity="center"
-                android:background="@drawable/bg_shutter_inner" />
-        </FrameLayout>
-
-        <!-- Quick Video Record Button -->
-        <FrameLayout
-            android:id="@+id/btnQuickVideo"
-            android:layout_width="54dp"
-            android:layout_height="54dp"
-            android:layout_marginStart="20dp"
-            android:background="@drawable/bg_video_outer"
-            android:clickable="true"
-            android:contentDescription="Grabar video rápido"
-            android:focusable="true"
+        <!-- Photo Mode Top-Right Indicators (HDR + HQ+) -->
+        <LinearLayout
+            android:id="@+id/photoTopControls"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
             app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintStart_toEndOf="@id/btnShutter"
+            app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintTop_toTopOf="parent">
 
-            <View
-                android:id="@+id/videoBtnCore"
-                android:layout_width="22dp"
-                android:layout_height="22dp"
-                android:layout_gravity="center"
-                android:background="@drawable/bg_video_dot" />
-        </FrameLayout>
+            <TextView
+                android:id="@+id/btnHdrMode"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:background="@drawable/bg_ios_top_pill_active"
+                android:gravity="center"
+                android:letterSpacing="0.04"
+                android:paddingHorizontal="10dp"
+                android:text="HDR"
+                android:textColor="@color/ios_yellow"
+                android:textSize="11sp"
+                android:textStyle="bold" />
 
-        <!-- Switch Front/Rear Camera -->
-        <ImageButton
-            android:id="@+id/btnFlipCamera"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:background="@drawable/bg_circle_btn"
-            android:contentDescription="Cambiar cámara"
-            android:padding="10dp"
-            android:src="@drawable/ic_flip_camera"
+            <View
+                android:layout_width="8dp"
+                android:layout_height="1dp" />
+
+            <TextView
+                android:id="@+id/btnQualityMode"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:background="@drawable/bg_ios_top_pill_active"
+                android:gravity="center"
+                android:letterSpacing="0.04"
+                android:paddingHorizontal="10dp"
+                android:text="HQ+"
+                android:textColor="@color/ios_yellow"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Video Mode Top-Right iOS Format Switcher (HD · 60 / HD · 30 / 4K · 30) -->
+        <TextView
+            android:id="@+id/btnVideoQuality"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:background="@drawable/bg_ios_top_pill"
+            android:gravity="center"
+            android:letterSpacing="0.06"
+            android:paddingHorizontal="11dp"
+            android:text="HD · 60"
+            android:textColor="@color/white"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:visibility="gone"
             app:layout_constraintBottom_toBottomOf="parent"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintTop_toTopOf="parent" />
 
     </androidx.constraintlayout.widget.ConstraintLayout>
+
+    <!-- Viewfinder Container (centers 4:3 Photo or 16:9 Video cleanly on OLED black) -->
+    <FrameLayout
+        android:id="@+id/viewfinderContainer"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="@color/black"
+        app:layout_constraintBottom_toTopOf="@id/bottomDock"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/topBar">
+
+        <!-- Direct Hardware Camera2 SurfaceView -->
+        <com.fastcam.redmi.AutoFitSurfaceView
+            android:id="@+id/surfaceView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="center" />
+
+        <!-- Subtle iOS Black Shutter Blink -->
+        <View
+            android:id="@+id/shutterFlashView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:alpha="0"
+            android:background="@color/black"
+            android:clickable="false"
+            android:focusable="false" />
+
+        <!-- Authentic Yellow iOS Focus Reticle -->
+        <com.fastcam.redmi.FocusSquareView
+            android:id="@+id/focusSquare"
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:visibility="gone" />
+
+        <!-- iOS Exposure (Sun) Slider -->
+        <LinearLayout
+            android:id="@+id/evContainer"
+            android:layout_width="210dp"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="66dp"
+            android:background="@drawable/bg_ios_ev_pill"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="5dp"
+            android:visibility="gone">
+
+            <ImageView
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:contentDescription="Exposición"
+                android:src="@drawable/ic_ios_sun" />
+
+            <SeekBar
+                android:id="@+id/evSeekBar"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:progressTint="@color/ios_yellow"
+                android:thumbTint="@color/ios_yellow" />
+        </LinearLayout>
+
+        <!-- Authentic iOS Zoom Capsule (.6 | 1x | 2) -->
+        <LinearLayout
+            android:id="@+id/zoomCapsule"
+            android:layout_width="wrap_content"
+            android:layout_height="42dp"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="14dp"
+            android:background="@drawable/bg_ios_zoom_capsule"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingHorizontal="5dp">
+
+            <TextView
+                android:id="@+id/btnZoomUW"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:layout_marginHorizontal="3dp"
+                android:background="@drawable/bg_ios_zoom_idle"
+                android:gravity="center"
+                android:text=".6"
+                android:textColor="@color/white"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/btnZoom1x"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginHorizontal="3dp"
+                android:background="@drawable/bg_ios_zoom_active"
+                android:gravity="center"
+                android:text="1x"
+                android:textColor="@color/ios_yellow"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnZoom2x"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:layout_marginHorizontal="3dp"
+                android:background="@drawable/bg_ios_zoom_idle"
+                android:gravity="center"
+                android:text="2"
+                android:textColor="@color/white"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+    </FrameLayout>
+
+    <!-- Bottom Authentic iPhone Control Dock -->
+    <LinearLayout
+        android:id="@+id/bottomDock"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:background="@color/black"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingTop="10dp"
+        android:paddingBottom="18dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <!-- iOS Mode Strip (VIDEO | FOTO) -->
+        <LinearLayout
+            android:id="@+id/modeStrip"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_marginBottom="14dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/tabVideo"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:letterSpacing="0.09"
+                android:paddingHorizontal="14dp"
+                android:text="VIDEO"
+                android:textColor="@color/ios_text_muted"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tabPhoto"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:letterSpacing="0.09"
+                android:paddingHorizontal="14dp"
+                android:text="FOTO"
+                android:textColor="@color/ios_yellow"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- iOS Shutter Row: Gallery Square | Big Shutter | Camera Flip -->
+        <androidx.constraintlayout.widget.ConstraintLayout
+            android:layout_width="match_parent"
+            android:layout_height="84dp"
+            android:paddingHorizontal="28dp">
+
+            <!-- Rounded Square Gallery Thumbnail -->
+            <ImageView
+                android:id="@+id/btnGallery"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="@drawable/bg_ios_gallery"
+                android:clipToOutline="true"
+                android:contentDescription="Galería"
+                android:scaleType="centerCrop"
+                android:src="@drawable/ic_photo_placeholder"
+                app:layout_constraintBottom_toBottomOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toTopOf="parent" />
+
+            <!-- Primary iOS Shutter (White in Photo, Red in Video, QuickTake on Long-Press) -->
+            <FrameLayout
+                android:id="@+id/btnShutter"
+                android:layout_width="76dp"
+                android:layout_height="76dp"
+                android:background="@drawable/bg_ios_shutter_ring"
+                android:clickable="true"
+                android:contentDescription="Obturador"
+                android:focusable="true"
+                app:layout_constraintBottom_toBottomOf="parent"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toTopOf="parent">
+
+                <View
+                    android:id="@+id/shutterInner"
+                    android:layout_width="62dp"
+                    android:layout_height="62dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/bg_ios_shutter_photo" />
+            </FrameLayout>
+
+            <!-- Flip Camera Circular Button -->
+            <ImageButton
+                android:id="@+id/btnFlipCamera"
+                android:layout_width="46dp"
+                android:layout_height="46dp"
+                android:background="@drawable/bg_ios_flip"
+                android:contentDescription="Cambiar cámara"
+                android:padding="10dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_ios_flip"
+                app:layout_constraintBottom_toBottomOf="parent"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintTop_toTopOf="parent" />
+
+        </androidx.constraintlayout.widget.ConstraintLayout>
+    </LinearLayout>
 
 </androidx.constraintlayout.widget.ConstraintLayout>

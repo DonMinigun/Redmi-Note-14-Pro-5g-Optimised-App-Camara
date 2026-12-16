@@ -1,3 +1,3 @@
-# Keep CameraX interop & extension classes intact
--keep class androidx.camera.** { *; }
--dontwarn androidx.camera.**
+# Pure Camera2 + ViewBinding rules
+-keep class com.fastcam.redmi.AutoFitSurfaceView { *; }
+-keep class com.fastcam.redmi.FocusSquareView { *; }
