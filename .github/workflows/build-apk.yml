@@ -45,7 +45,7 @@ jobs:
 
       - name: Rename APK
         working-directory: ${{ steps.locate.outputs.dir }}
-        run: cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/FastCam-v1.0.0.apk"
+        run: cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/FastCam-v2.0.0.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
